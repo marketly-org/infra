@@ -37,11 +37,6 @@ verification:
 llm:
   apiKeySecretName: sentinel-llm-keys
   endpoints:
-    - name: github-gpt-4.1-mini
-      protocol: openai
-      base_url: https://models.github.ai/inference/chat/completions
-      model: openai/gpt-4.1-mini
-      api_key_env: GITHUB_TOKEN
     - name: groq-120b
       protocol: openai
       base_url: https://api.groq.com/openai/v1/chat/completions
