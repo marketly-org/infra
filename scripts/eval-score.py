@@ -26,7 +26,7 @@ REPOS = [
     "recommendation-engine",
 ]
 EXPECTED = {
-    "checkout-api": "timeout",
+    "checkout-api": r"timeout\s*=",
     "payments-api": "IdempotencyKey",
     "inventory-api": "UPDATE.*reserved",
     "user-api": "LRU|TTL|setTimeout|eviction",
@@ -144,7 +144,12 @@ def main(art_dir):
                 diff = api(
                     f"https://api.github.com/repos/{ORG}/{repo}/pulls/{pr_num}",
                     accept="application/vnd.github.v3.diff")
-                if re.search(EXPECTED[repo], diff):
+                # Match only added lines: a pattern word appearing in a test name,
+                # docstring or comment (e.g. "test_checkout_timeout") is not a fix.
+                added = "\n".join(
+                    l[1:] for l in diff.splitlines()
+                    if l.startswith("+") and not l.startswith("+++"))
+                if re.search(EXPECTED[repo], added):
                     fix_match = "YES"
                     matched += 1
                 else:
