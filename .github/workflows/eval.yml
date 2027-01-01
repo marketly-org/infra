@@ -88,8 +88,8 @@ jobs:
             echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin || echo "Docker Hub login failed; pulling anonymously"
           fi
           for img in postgres:16-alpine redis:7-alpine python:3.12-slim curlimages/curl:8.11.1; do
-            if docker pull "$img"; then
-              kind load docker-image "$img" --name marketly-eval
+            if docker pull --platform linux/amd64 "$img"; then
+              kind load docker-image "$img" --name marketly-eval || echo "kind load skipped for $img (node will pull directly)"
             fi
           done
 
