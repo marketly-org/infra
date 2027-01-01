@@ -249,7 +249,7 @@ data:
 
     from grpc_tools import protoc
     rc = protoc.main(
-        ["-I/protos", "--python_out=/protos_gen",
+        ["grpc_tools.protoc", "-I/protos", "--python_out=/protos_gen",
          "--grpc_python_out=/protos_gen", "/protos/recommendation.proto"]
     )
     if rc != 0:
