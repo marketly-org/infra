@@ -96,6 +96,7 @@ jobs:
       - name: Run Sentinel v3 eval
         env:
           GITHUB_TOKEN: ${{ secrets.MARKETLY_GITHUB_TOKEN }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           WAIT_MINUTES: ${{ inputs.wait_minutes || '30' }}

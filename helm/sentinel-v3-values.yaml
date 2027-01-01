@@ -37,6 +37,15 @@ verification:
 llm:
   apiKeySecretName: sentinel-llm-keys
   endpoints:
+    - name: azure-gpt-4.1-mini
+      protocol: openai
+      base_url: https://sentinel-aoai-kz.openai.azure.com/openai/v1/chat/completions
+      model: gpt-4.1-mini
+      api_key_env: AZURE_OPENAI_API_KEY
+      # Azure /openai/v1/models advertises no pricing; GlobalStandard pay-per-token list prices (USD per 1M).
+      prompt_price_per_1m: 0.40
+      completion_price_per_1m: 1.60
+      cached_prompt_price_per_1m: 0.10
     - name: groq-120b
       protocol: openai
       base_url: https://api.groq.com/openai/v1/chat/completions
@@ -52,11 +61,11 @@ llm:
       base_url: https://openrouter.ai/api/v1/chat/completions
       model: openrouter/free
       api_key_env: OPENROUTER_API_KEY
-  maxBudgetUSD: 2.0
+  maxBudgetUSD: 0.10
   maxTokensPerRun: 80000
   maxSteps: 14
   dailyMaxTokens: 0
-  dailyMaxUSD: 0
+  dailyMaxUSD: 2.0
   maxInCallWait: 25s
   maxInCallWaits: 3
   deferredRetry:
