@@ -115,7 +115,7 @@ fixPipeline:
   runTimeout: 10m
 
 sandbox:
-  driver: local
+  driver: k8s
   apiEnabled: false
 
 resources:
