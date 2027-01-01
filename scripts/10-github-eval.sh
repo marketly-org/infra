@@ -1,39 +1,24 @@
 #!/bin/bash
-# 10-github-eval.sh — Sentinel investigation-quality eval on GitHub Actions.
+# 10-github-eval.sh — Sentinel v3 investigation & fix evaluation on GitHub Actions.
 #
-# Runs inside a workflow job on an ubuntu-latest runner with a kind cluster
-# already created by .github/workflows/eval.yml (which injects GHCR pull
-# credentials into the node's containerd, so the private service images
-# pull without per-pod imagePullSecrets).
+# Runs inside a workflow job on an ubuntu-latest runner with a kind + Calico
+# cluster already created by .github/workflows/eval.yml (which injects GHCR
+# pull credentials into containerd and builds/loads sentinel-v3:eval from
+# karimzakzouk/sentinel@v3).
 #
 # Phases:
 #   1. Record pre-eval SHAs of the 9 service repos (for the reset step)
-#   2. Boot in-cluster Postgres + Redis (replaces Azure PG / Azure Cache)
+#   2. Boot in-cluster Postgres + Redis
 #   3. Create every secret the 9 deployments reference
 #   4. Install ingress-nginx
 #   5. Install Argo CD, wire git credentials, sync all 9 services
-#   6. Scale services to $REPLICAS (fit the single kind node)
-#   6.5. Environment tuning (cap user-api heap so the leak OOMs in-window)
-#   7. Install Sentinel (chart $SENTINEL_CHART_VERSION) with Groq + GitHub token
-#   8. Start traffic + soak for $WAIT_MINUTES, snapshotting state
-#   9. Score Sentinel's PRs vs ground truth, write step summary + artifacts
+#   6. Scale services to $REPLICAS
+#   6.5. Environment tuning (cap user-api heap so the leak triggers in-window)
+#   6.6. Deploy slow-inventory stand-in for checkout-api
+#   7. Install Sentinel v3 from local chart (sentinel-src/charts/sentinel)
+#   8. Start traffic + job injectors + soak for $WAIT_MINUTES, snapshotting v3 API
+#   9. Score Sentinel v3 PRs vs ground truth, write step summary + artifacts
 #  10. Reset service repos to pre-eval SHAs (default on)
-#
-# Required env:
-#   GITHUB_TOKEN  PAT with repo + read:packages on marketly-org
-#   LLM_PROVIDER  groq | gemini | cerebras
-#   <PROVIDER>_API_KEY  the matching key (GROQ_API_KEY / GEMINI_API_KEY /
-#                       CEREBRAS_API_KEY)
-# Optional env (defaults):
-#   WAIT_MINUTES=45  REPLICAS=2  MIN_SANDBOX_LEVEL=3  RESET_REPOS=true
-#   FAST_MODEL / FRONTIER_MODEL  per-provider defaults below
-#   MAX_FIX_SERVICES=3  distinct services sentinel may run fix pipelines for
-#                       (0 = unlimited; needs chart >= 1.7.7 — gate below
-#                       fatals if the budget log line is missing)
-#   OPENROUTER_API_KEY  optional 3rd pool provider (free ling models)
-#
-# Exit code: 0 = eval ran (score is in the summary, whatever it is);
-# 1 = harness broke (nothing deployed, or zero incidents detected).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -46,64 +31,14 @@ REPOS=(
 API=https://api.github.com
 ART="$PWD/eval-artifacts"
 
-WAIT_MINUTES="${WAIT_MINUTES:-45}"
-REPLICAS="${REPLICAS:-2}"
-MIN_SANDBOX_LEVEL="${MIN_SANDBOX_LEVEL:-3}"
+WAIT_MINUTES="${WAIT_MINUTES:-30}"
+REPLICAS="${REPLICAS:-1}"
 RESET_REPOS="${RESET_REPOS:-true}"
-# Default provider: GROQ (reverted 2026-09-24 after run #13). Head-to-head
-# on the same incident set: Groq (run #12) shipped 4/9 PRs; Gemini free tier
-# (run #13) shipped 1/9 — its 20-RPM bucket starved 6/7 concurrent fix
-# proposers until their 5-min context deadlines blew (attempts 4/5/6 failed
-# in 2ms each). Groq's TPM waits are slower per-call but its aggregate
-# throughput under 7 parallel investigations wins. Gemini stays available
-# via LLM_PROVIDER=gemini.
-LLM_PROVIDER="${LLM_PROVIDER:-groq}"
-case "$LLM_PROVIDER" in
-  gemini)
-    # Round-3 bench (2026-09-24): 3.1/3.5/3.8-flash + gemma-4 all 503/500
-    # "high demand" on the free tier; 2.5-flash is 5/5+5/5 on the run-#12
-    # incident prompts and reliable. Run #13 measured the free-tier quota:
-    # generate_content_free_tier_requests limit=20/min for 2.5-flash. 20 RPM
-    # is NOT enough for 7 concurrent incident pipelines — only the first
-    # fix proposal survives; the rest die on context deadlines.
-    FAST_MODEL="${FAST_MODEL:-gemini-2.5-flash}"
-    FRONTIER_MODEL="${FRONTIER_MODEL:-gemini-2.5-flash}" ;;
-  groq)
-    # Run #12 config: 4/9 PRs, best free-tier result so far. gpt-oss-120b
-    # TPM waits killed checkout-api's fix proposer once (context deadline),
-    # but 6/7 pipelines still completed vs Gemini's 1/7 in run #13.
-    FAST_MODEL="${FAST_MODEL:-openai/gpt-oss-20b}"
-    FRONTIER_MODEL="${FRONTIER_MODEL:-openai/gpt-oss-120b}" ;;
-  cerebras)
-    FAST_MODEL="${FAST_MODEL:-qwen-3.8-27b}"
-    FRONTIER_MODEL="${FRONTIER_MODEL:-gpt-oss-120b}" ;;
-  *) echo "ERROR: unknown LLM_PROVIDER '$LLM_PROVIDER'"; exit 1 ;;
-esac
-SENTINEL_CHART_VERSION="${SENTINEL_CHART_VERSION:-1.7.11}"
-SENTINEL_API_TOKEN="marketly-sentinel-token"
-# Distinct services sentinel may run the LLM fix pipeline for. Default 3:
-# each pipeline costs 30-60k tokens and they share the provider's DAILY
-# org quota — run #20 (uncapped, 6 incidents) hit Groq TPD exhaustion
-# with 0 PRs. 3 services ≈ 100-150k tokens: fits a fresh 200k TPD day
-# even with some spill onto the overflow providers. 0 = unlimited.
-MAX_FIX_SERVICES="${MAX_FIX_SERVICES:-3}"
-# autoMerge confidence floor. 0.55 is eval-calibrated: free-tier
-# fix-proposers self-report 0.61-0.68 on fixes that match ground truth
-# (run #21: 3/3 at those scores), so 0.70 = "never merge" with zero
-# quality signal — the highest-confidence fix that run was the broken
-# one. The measured gates (sandbox L1-L5 + CI) do the real filtering;
-# this only floors genuine "I'm flailing" ~0.3-0.4 self-reports.
-MIN_CONFIDENCE="${MIN_CONFIDENCE:-0.55}"
 
 # Guard rails
-WAIT_MINUTES=$(( WAIT_MINUTES > 240 ? 240 : WAIT_MINUTES ))
+WAIT_MINUTES=$(( WAIT_MINUTES > 180 ? 180 : WAIT_MINUTES ))
 
 : "${GITHUB_TOKEN:?Set GITHUB_TOKEN to a PAT with repo + read:packages on marketly-org}"
-case "$LLM_PROVIDER" in
-  gemini)   : "${GEMINI_API_KEY:?Set GEMINI_API_KEY (LLM_PROVIDER=gemini)}" ;;
-  groq)     : "${GROQ_API_KEY:?Set GROQ_API_KEY (LLM_PROVIDER=groq)}" ;;
-  cerebras) : "${CEREBRAS_API_KEY:?Set CEREBRAS_API_KEY (LLM_PROVIDER=cerebras)}" ;;
-esac
 
 mkdir -p "$ART"
 
@@ -456,338 +391,40 @@ echo "  checkout-api now routed through the 8s slow sink (bug will fire:"
 echo "  event-loop freeze -> liveness failures -> restarts)"
 
 # ---------------------------------------------------------------- phase 7
-log "Phase 7/10: Sentinel (chart $SENTINEL_CHART_VERSION, provider=$LLM_PROVIDER)"
+log "Phase 7/10: Sentinel v3 (chart from sentinel-src/charts/sentinel)"
 
-case "$LLM_PROVIDER" in
-  gemini)   LLM_API_KEY="$GEMINI_API_KEY" ;;
-  groq)     LLM_API_KEY="$GROQ_API_KEY" ;;
-  cerebras) LLM_API_KEY="$CEREBRAS_API_KEY" ;;
-esac
+kubectl create namespace sentinel --dry-run=client -o yaml | kubectl apply -f -
 
-# Fail fast if the configured models no longer exist or do not respond (run
-# 35890547218 lost a full 40-min eval to a deprecated model name: every
-# investigation died at round 1 with "model does not exist").
-echo "  validating $LLM_PROVIDER models (frontier=$FRONTIER_MODEL fast=$FAST_MODEL)..."
-case "$LLM_PROVIDER" in
-  gemini)
-    # Native v1beta endpoint — the exact URL + auth goai's google provider
-    # uses in production (the OpenAI-compat path is NOT used for gemini).
-    # Lists models, then smoke-tests each configured model with a tiny
-    # generateContent call (catches 503 "high demand" and 404 deprecations
-    # that listing alone misses).
-    MODELS_JSON=$(curl -s -m 30 \
-      "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$LLM_API_KEY")
-    MODELS_LIST=$(printf '%s' "$MODELS_JSON" | python3 -c '
-import json, sys
-try:
-    print("\n".join(m["name"].removeprefix("models/") for m in json.load(sys.stdin).get("models", [])))
-except Exception:
-    print("")')
-    if [ -z "$MODELS_LIST" ]; then
-      echo "  ERROR: could not list Gemini models. Raw response:"
-      printf '%s\n' "$MODELS_JSON" | head -c 500; echo
-      exit 1
-    fi
-    for M in "$FRONTIER_MODEL" "$FAST_MODEL"; do
-      if ! echo "$MODELS_LIST" | grep -qx "$M"; then
-        echo "  FAIL: model '$M' is not available to this key (deprecated? renamed?)"
-        echo "  Available: $(echo "$MODELS_LIST" | tr '\n' ' ')"
-        exit 1
-      fi
-    done
-    echo "  both models listed; smoke-testing generateContent..."
-    for M in "$FRONTIER_MODEL" "$FAST_MODEL"; do
-      SMOKE_CODE=$(curl -s -o /tmp/gemini-smoke.json -w '%{http_code}' -m 60 \
-        "https://generativelanguage.googleapis.com/v1beta/models/$M:generateContent?key=$LLM_API_KEY" \
-        -H 'Content-Type: application/json' \
-        -d '{"contents":[{"parts":[{"text":"Reply with the single word OK"}]}],"generationConfig":{"maxOutputTokens":512}}')
-      if [ "$SMOKE_CODE" != "200" ]; then
-        echo "  FAIL: $M smoke test HTTP $SMOKE_CODE:"
-        head -c 400 /tmp/gemini-smoke.json; echo
-        exit 1
-      fi
-    done
-    echo "  both models respond"
-    ;;
-  groq)
-    MODELS_JSON=$(curl -s -H "Authorization: Bearer $LLM_API_KEY" \
-      https://api.groq.com/openai/v1/models)
-    MODELS_LIST=$(printf '%s' "$MODELS_JSON" | python3 -c '
-import json, sys
-try:
-    print("\n".join(m["id"] for m in json.load(sys.stdin).get("data", [])))
-except Exception:
-    print("")')
-    if [ -z "$MODELS_LIST" ]; then
-      echo "  ERROR: could not list Groq models. Raw response:"
-      printf '%s\n' "$MODELS_JSON" | head -c 500; echo
-      exit 1
-    fi
-    echo "  available: $(echo "$MODELS_LIST" | tr '\n' ' ')"
-    for M in "$FRONTIER_MODEL" "$FAST_MODEL"; do
-      if ! echo "$MODELS_LIST" | grep -qx "$M"; then
-        echo "  FAIL: model '$M' is not available to this key (deprecated? renamed?)"
-        echo "  Pick from the list above and re-dispatch with fast_model/frontier_model inputs."
-        exit 1
-      fi
-    done
-    echo "  both models available"
-    ;;
-  cerebras)
-    # Cloudflare error-1010s non-browser user agents, so identify as one.
-    MODELS_JSON=$(curl -s -m 30 -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
-      -H "Authorization: Bearer $LLM_API_KEY" https://api.cerebras.ai/v1/models)
-    MODELS_LIST=$(printf '%s' "$MODELS_JSON" | python3 -c '
-import json, sys
-try:
-    print("\n".join(m["id"] for m in json.load(sys.stdin).get("data", [])))
-except Exception:
-    print("")')
-    if [ -z "$MODELS_LIST" ]; then
-      echo "  ERROR: could not list Cerebras models. Raw response:"
-      printf '%s\n' "$MODELS_JSON" | head -c 500; echo
-      exit 1
-    fi
-    echo "  available: $(echo "$MODELS_LIST" | tr '\n' ' ')"
-    for M in "$FRONTIER_MODEL" "$FAST_MODEL"; do
-      if ! echo "$MODELS_LIST" | grep -qx "$M"; then
-        echo "  FAIL: model '$M' is not available to this key"
-        exit 1
-      fi
-    done
-    echo "  both models available"
-    ;;
-esac
+kubectl -n sentinel create secret generic sentinel-llm-keys \
+  --from-literal=GITHUB_TOKEN="$GITHUB_TOKEN" \
+  --from-literal=GROQ_API_KEY="${GROQ_API_KEY:-}" \
+  --from-literal=OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-}" \
+  --dry-run=client -o yaml | kubectl apply -f -
 
-helm repo add sentinel https://karimzakzouk.github.io/sentinel/ 2>/dev/null || true
-helm repo update >/dev/null
-# --- LLM failover pool (SENTINEL_LLM_PROVIDERS) ----------------------------
-# NOTE: requires chart >= 1.7.6. In 1.7.4 the pool was dead code
-# (loadLLMProviders() existed but Load() never called it — runs #15/#16
-# booted single-provider with a perfectly delivered env var). In 1.7.5
-# the pool was wired but failover sent the PRIMARY's model name to every
-# provider, so the gemini overflow always died with 'unexpected model
-# name format' (run #19: all 6 incidents failed, 0/9). 1.7.6 remaps the
-# model per provider entry.
-# Stacks overflow providers behind the primary. When the primary
-# hard-fails a call (retries exhausted — e.g. Groq TPM/TPD starvation,
-# which killed checkout-api in runs #12/#14 and EVERY PR in run #20),
-# the pool's circuit breaker fails over instead of sleeping out the
-# window. Entries carry their own models. Three layers when all keys
-# are present:
-#   1. $LLM_PROVIDER (primary)
-#   2. the other big-provider key (groq <-> gemini)
-#   3. OpenRouter free tier — inclusionai/ling-3.0-flash-fin:free, the
-#      2026-09-25 bench winner: 2/2 on the real run-#12 incident prompts,
-#      3.4s/2.4s, reasoning arrives in message.reasoning (separate field)
-#      so it cannot leak into content. Daily cap ~50 req: only reached
-#      when BOTH big providers are down, which is exactly when it's
-#      worth spending.
-POOL_ENTRIES=("{\"id\":\"primary\",\"provider\":\"$LLM_PROVIDER\",\"apiKey\":\"$LLM_API_KEY\",\"fastModel\":\"$FAST_MODEL\",\"frontierModel\":\"$FRONTIER_MODEL\",\"priority\":1}")
-case "$LLM_PROVIDER" in
-  groq)
-    if [ -n "${GEMINI_API_KEY:-}" ]; then
-      POOL_ENTRIES+=("{\"id\":\"gemini-overflow\",\"provider\":\"gemini\",\"apiKey\":\"$GEMINI_API_KEY\",\"fastModel\":\"gemini-2.5-flash\",\"frontierModel\":\"gemini-2.5-flash\",\"priority\":2}")
-    fi ;;
-  gemini)
-    if [ -n "${GROQ_API_KEY:-}" ]; then
-      POOL_ENTRIES+=("{\"id\":\"groq-overflow\",\"provider\":\"groq\",\"apiKey\":\"$GROQ_API_KEY\",\"fastModel\":\"openai/gpt-oss-20b\",\"frontierModel\":\"openai/gpt-oss-120b\",\"priority\":2}")
-    fi ;;
-esac
-if [ -n "${OPENROUTER_API_KEY:-}" ]; then
-  OR_PRIO=$(( ${#POOL_ENTRIES[@]} + 1 ))
-  POOL_ENTRIES+=("{\"id\":\"openrouter-overflow\",\"provider\":\"openrouter\",\"apiKey\":\"$OPENROUTER_API_KEY\",\"fastModel\":\"inclusionai/ling-3.0-flash-fin:free\",\"frontierModel\":\"inclusionai/ling-3.0-flash-fin:free\",\"priority\":$OR_PRIO}")
-  # 4th entry: second OR free model on a SEPARATE ~50-req/day budget, so
-  # the overflow bench survives one model's daily cap + its 429 windows.
-  # ling-3.0-flash-sante:free — same 2026-09-25 bench, 2/2 on the real
-  # run-#12 prompts, 4.0s/25.2s. Different family than nemotron (whose
-  # ultra variant "passed" at 0.4s — fast enough to smell like junk
-  # completions that happen to parse). Only reached when fin's breaker
-  # is open, i.e. every entry above it is already failing.
-  OR2_PRIO=$(( ${#POOL_ENTRIES[@]} + 1 ))
-  POOL_ENTRIES+=("{\"id\":\"openrouter-overflow-2\",\"provider\":\"openrouter\",\"apiKey\":\"$OPENROUTER_API_KEY\",\"fastModel\":\"inclusionai/ling-3.0-flash-sante:free\",\"frontierModel\":\"inclusionai/ling-3.0-flash-sante:free\",\"priority\":$OR2_PRIO}")
-fi
-PROVIDERS_SETS=()
-if [ "${#POOL_ENTRIES[@]}" -gt 1 ]; then
-  PROVIDERS_SET_JSON="[$(IFS=,; echo "${POOL_ENTRIES[*]}")]"
-  # MUST go through an array: in an unquoted ${var:+word} the double quotes
-  # around the value are parsed as shell quote OPERATORS, splitting the
-  # flag into three argv pieces — helm then receives
-  # `sentinel.llm.providers=` with an EMPTY value, silently sets it to nil,
-  # and the pod boots in single-provider mode (run #15: pool "configured",
-  # log said disabled, checkout-api died on TPM for the third time).
-  PROVIDERS_SETS+=(--set-json "sentinel.llm.providers=$PROVIDERS_SET_JSON")
-  echo "  llm pool: ${#POOL_ENTRIES[@]} providers ($LLM_PROVIDER primary + $(( ${#POOL_ENTRIES[@]} - 1 )) overflow)"
-fi
-
-# --- Sandbox (Kaniko) registry auth -----------------------------------------
-# Canary images go to the PROD registry by design (kaniko.go: any image
-# name containing "/" is used as-is, so the prod namespace's pull secrets
-# cover the canary too). Our services live on ghcr.io/marketly-org/*, so
-# the registry auth must be for GHCR — a GitHub PAT with write:packages,
-# not Docker Hub creds (run #15 failed here: Kaniko pushed canaries to
-# ghcr.io with docker.io creds -> UNAUTHORIZED on every build).
-# The chart's single auth slot (dockerHubUsername/dockerHubToken +
-# kanikoRegistry) is overloaded: registry=ghcr.io + PAT password.
-SANDBOX_SETS=()
-GH_USER=$(curl -s -m 15 -H "Authorization: token $GITHUB_TOKEN" https://api.github.com/user \
-  | jq -r '.login // empty' 2>/dev/null || true)
-if [ -n "$GH_USER" ]; then
-  SANDBOX_SETS+=(--set-string "sentinel.kanikoRegistry=ghcr.io"
-                 --set-string "sentinel.dockerHubUsername=$GH_USER"
-                 --set-string "sentinel.dockerHubToken=$GITHUB_TOKEN")
-  echo "  sandbox: Kaniko pushes -> ghcr.io as $GH_USER"
-else
-  echo "  sandbox: could not resolve GH user — Kaniko pushes will fail (auto-merge gate 3 closed)"
-fi
-
-# Image tag MUST track the chart version: helm/sentinel-values.yaml pins
-# image.tag for local deploys, and a values override beats the chart default
-# (run #17: chart 1.7.5 + values tag 1.7.4 -> old binary ran, pool wiring
-# fix absent, run died at the verify gate with nothing wrong in any render).
-helm upgrade --install sentinel sentinel/sentinel \
-  --namespace sentinel --create-namespace \
-  --version "$SENTINEL_CHART_VERSION" \
-  --values helm/sentinel-values.yaml \
-  --set image.tag="$SENTINEL_CHART_VERSION" \
-  --set sentinel.githubToken="$GITHUB_TOKEN" \
-  --set sentinel.llm.apiKey="$LLM_API_KEY" \
-  --set sentinel.llm.provider="$LLM_PROVIDER" \
-  --set sentinel.llm.fastModel="$FAST_MODEL" \
-  --set sentinel.llm.frontierModel="$FRONTIER_MODEL" \
-  --set sentinel.autoMerge.minSandboxLevel="$MIN_SANDBOX_LEVEL" \
-  --set sentinel.autoMerge.minConfidence="$MIN_CONFIDENCE" \
-  --set sentinel.maxFixServices="$MAX_FIX_SERVICES" \
-  "${PROVIDERS_SETS[@]}" \
-  "${SANDBOX_SETS[@]}" \
+helm lint sentinel-src/charts/sentinel
+helm upgrade --install sentinel sentinel-src/charts/sentinel \
+  --namespace sentinel \
+  --values helm/sentinel-v3-values.yaml \
   --wait --timeout 300s
-echo "  sentinel installed (maxFixServices=$MAX_FIX_SERVICES)"
 
-# The chart has no knobs for the pipeline deadlines (as of 1.7.4), so they
-# are patched in post-install. Run #14 post-mortem: 5 concurrent gpt-oss-120b
-# fix proposals drained Groq's TPM; the LAST proposer in line (checkout-api,
-# 2/2 runs) exhausted its 5-min context budget while waiting on rate-limit
-# windows — attempts 4/5/6 failed in ~2ms each. The investigation timeout is
-# the parent budget, so it must rise too (fix-proposer ctx derives from it).
-# SENTINEL_MAX_FIX_SERVICES is set via helm on chart >= 1.7.7, but restating
-# it here makes the patch chart-version-independent (a 1.7.6 chart silently
-# ignores the helm value; this still arms the budget in the running pod).
-kubectl -n sentinel set env deploy/sentinel \
-  SENTINEL_FIX_PROPOSER_TIMEOUT="${SENTINEL_FIX_PROPOSER_TIMEOUT:-900}" \
-  SENTINEL_INVESTIGATION_TIMEOUT="${SENTINEL_INVESTIGATION_TIMEOUT:-1200}" \
-  SENTINEL_MAX_FIX_SERVICES="$MAX_FIX_SERVICES"
-kubectl -n sentinel rollout status deploy/sentinel --timeout=180s
-echo "  sentinel deadlines: fix-proposer 900s, investigation 1200s; fix budget: $MAX_FIX_SERVICES services"
-
-  # Image/chart drift guard: the pod's self-reported version must equal the
-  # chart version (values-file tag drift once silently ran an old binary).
-  # NOTE: never `kubectl logs | grep -q` under `set -o pipefail` — grep -q
-  # exits at the FIRST match while kubectl is still streaming, kubectl dies
-  # on SIGPIPE (141), and pipefail fails the pipeline: the gate reports
-  # "absent" for a line that IS present (run #18: 1.7.5 confirmed in the
-  # log, gate FATALed 5/5). Capture first, match in bash — no pipes.
-  VER_OK=""
-  BOOT_LOGS=""
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    sleep 2
-    BOOT_LOGS="$(kubectl -n sentinel logs deploy/sentinel 2>/dev/null || true)"
-    if [[ "$BOOT_LOGS" == *"\"version\":\"$SENTINEL_CHART_VERSION\""* ]]; then
-      VER_OK="yes"; break
-    fi
-  done
-  if [ -z "$VER_OK" ]; then
-    echo "  FATAL: sentinel pod is not running binary $SENTINEL_CHART_VERSION:"
-    printf '%s\n' "$BOOT_LOGS" | grep -o 'version":"[^"]*' | head -1 || true
-    echo "  (image tag drift — check --set image.tag and the values file)"
-    exit 1
-  fi
-  echo "  sentinel binary: $SENTINEL_CHART_VERSION (verified in startup log)"
-
-  # Fix-budget guard, same philosophy as the version gate: an uncapped run
-  # against a shared daily quota is a guaranteed waste (run #20: every fix
-  # proposal 429'd, 0 PRs, 25 minutes burned). If MAX_FIX_SERVICES>0 but the
-  # budget log line is absent, the env never reached the pod (old chart
-  # template, failed rollout, values shadowing) — fail NOW, not at minute 25.
-  if [ "$MAX_FIX_SERVICES" -gt 0 ]; then
-    BUDGET_OK=""
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      sleep 2
-      BOOT_LOGS="$(kubectl -n sentinel logs deploy/sentinel 2>/dev/null || true)"
-      if [[ "$BOOT_LOGS" == *"fix-service budget enabled"* ]]; then
-        BUDGET_OK="yes"; break
-      fi
-    done
-    if [ -n "$BUDGET_OK" ]; then
-      echo "  fix budget: ACTIVE (cap $MAX_FIX_SERVICES services, verified in startup log)"
-    else
-      echo "  FATAL: MAX_FIX_SERVICES=$MAX_FIX_SERVICES but the budget never armed."
-      echo "  (chart < 1.7.7 ignores sentinel.maxFixServices and the kubectl set env"
-      echo "   patch didn't take — running uncapped would just re-run #20)"
-      exit 1
-    fi
-  fi
-
-
-# --- Post-install verification + self-heal (run #15 post-mortem) ------------
-# Run #15's pool was "configured" (harness echoed the setup line, helm
-# deployed without error) yet the pod booted in single-provider mode —
-# SENTINEL_LLM_PROVIDERS never made it into the live deployment. Every
-# component tested clean in isolation afterward (bash quoting on the real
-# runner, helm 3.13-3.22, chart tarball, values file, kubectl set env
-# round-trip, real secret contents — see debug-pool.yml run 36068580430),
-# so the mechanism is not reproducible. Instead of trusting it, VERIFY the
-# live deployment and repair directly if the env is missing. A direct
-# kubectl set env bypasses helm values entirely.
-if [ -n "$PROVIDERS_SET_JSON" ]; then
-  ENV_NAMES="$(kubectl -n sentinel get deploy sentinel -o jsonpath='{.spec.template.spec.containers[0].env[*].name}' 2>/dev/null || true)"
-  if [[ " $ENV_NAMES " == *" SENTINEL_LLM_PROVIDERS "* ]]; then
-    echo "  llm pool: env present in live deployment"
-  else
-    echo "  llm pool: env MISSING after install — patching directly"
-    kubectl -n sentinel set env deploy/sentinel \
-      "SENTINEL_LLM_PROVIDERS=$PROVIDERS_SET_JSON"
-    kubectl -n sentinel rollout status deploy/sentinel --timeout=180s
-  fi
-  # Ground truth: the pod's own startup log. If this line is absent the
-  # pool is NOT active and the run is a guaranteed waste of 50 minutes —
-  # fail now instead. Retry briefly: the repaired pod's container may take
-  # a few seconds to reach its startup logging.
-  POOL_OK=""
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    sleep 2
-    BOOT_LOGS="$(kubectl -n sentinel logs deploy/sentinel 2>/dev/null || true)"
-    if [[ "$BOOT_LOGS" == *"failover pool enabled"* ]]; then
-      POOL_OK="yes"; break
-    fi
-  done
-  if [ -n "$POOL_OK" ]; then
-    echo "  llm pool: ACTIVE (verified in sentinel startup log)"
-  else
-    echo "  FATAL: llm pool not active after install + repair attempt."
-    echo "  sentinel startup env lines:"
-    kubectl -n sentinel logs deploy/sentinel 2>/dev/null | grep -iE 'failover pool|llm' | head -5
-    exit 1
-  fi
-fi
+kubectl -n sentinel rollout status deploy/sentinel-sentinel --timeout=180s
+echo "  sentinel v3 deployed (image sentinel-v3:eval)"
 
 # ---------------------------------------------------------------- phase 8
 log "Phase 8/10: traffic + ${WAIT_MINUTES}m soak"
 bash scripts/02-start-traffic.sh
 kubectl apply -f k8s/eval/login-hammer.yaml
-# Worker-queue + gRPC injectors: Sidekiq orders/payments (analytics deadlock),
-# Celery notifications (SMTP failures), gRPC recommend+append (segfault race).
 bash scripts/06-start-job-traffic.sh
 
 PF_PID=""
 pf_start() {
-  kubectl -n sentinel port-forward svc/sentinel 18000:8000 >/dev/null 2>&1 &
+  kubectl -n sentinel port-forward svc/sentinel-sentinel 18080:8080 >/dev/null 2>&1 &
   PF_PID=$!
 }
 sentinel_get() {
   local body="" attempt
   for attempt in 1 2 3; do
-    if body=$(curl -sf -H "Authorization: Bearer $SENTINEL_API_TOKEN" \
-                   "http://localhost:18000$1" 2>/dev/null); then
+    if body=$(curl -sf "http://127.0.0.1:18080$1" 2>/dev/null); then
       printf '%s' "$body"
       return 0
     fi
@@ -799,145 +436,69 @@ sentinel_get() {
 }
 trap '[ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true' EXIT
 pf_start
+sleep 3
+
+echo "  healthz: $(sentinel_get /healthz || echo 'unreachable')"
+sentinel_get /api/v1/ledger/verify > "$ART/ledger-verify.json" || true
+echo "  ledger verify: $(cat "$ART/ledger-verify.json" 2>/dev/null || echo 'n/a')"
 
 print_incidents() {
   python3 -c '
 import json, sys
 try:
-    inc = json.load(sys.stdin) or []   # empty list marshals as JSON null
+    raw = json.load(sys.stdin)
+    inc = raw.get("incidents", []) if isinstance(raw, dict) else (raw or [])
 except Exception:
     print("  (unparseable incident JSON)"); raise SystemExit
-for i in inc:
-    svc = (i.get("cluster") or {}).get("service", "?")
-    st = i.get("status", "?")
-    rc = (i.get("state") or {}).get("root_cause") or {}
-    conf = rc.get("confidence") or 0
+for i in inc or []:
+    eid = i.get("entity_id") or "?"
+    svc = eid.rstrip("/").split("/")[-1]
+    st = i.get("state") or "?"
+    fs = i.get("fix_status") or "-"
+    tier = i.get("verification_tier") or "-"
+    pr = i.get("pr_url") or "-"
+    inv = i.get("investigation") or {}
+    conf = inv.get("confidence") or 0
     conf = conf if isinstance(conf, (int, float)) else 0
-    stmt = (rc.get("statement") or "")[:70]
-    print(f"  {svc:<22} {st:<14} conf={conf:>4.0%}  {stmt}")
-print(f"  total incidents: {len(inc)}")'
+    print(f"  {svc:<22} state={st:<12} fix={fs:<14} tier={tier:<26} conf={conf:>4.0%}  pr={pr}")
+print(f"  total incidents: {len(inc or [])}")'
 }
 
 SOAK_END=$((SECONDS + WAIT_MINUTES * 60))
-NEXT_INC=$((SECONDS + 10))
-NEXT_DIAG=$((SECONDS + 60))
+NEXT_INC=$((SECONDS + 30))
 NEXT_RESTOCK=$((SECONDS + 45))
 while [ $SECONDS -lt $SOAK_END ]; do
   sleep 10
-  # Replenish inventory availability every 60s: reserve-only traffic
-  # burns reserved capacity to zero in ~1 minute, after which everything
-  # 409s and (a) checkout's chain stalls at reserve and (b) the oversell
-  # race never gets another boundary to fire on.
   if [ $SECONDS -ge $NEXT_RESTOCK ]; then
     NEXT_RESTOCK=$((SECONDS + 45))
     kubectl -n marketly exec deploy/postgres -- env PGPASSWORD=marketly-eval \
       psql -U marketly -d inventory -c "UPDATE products SET reserved = 0" >/dev/null 2>&1 || true
   fi
   if [ $SECONDS -ge $NEXT_INC ]; then
-    NEXT_INC=$((SECONDS + 300))
+    NEXT_INC=$((SECONDS + 180))
     LEFT=$(( (SOAK_END - SECONDS + 59) / 60 ))
     echo "--- soak: ${LEFT}m remaining ---"
-    if sentinel_get "/incidents?limit=50" > "$ART/incidents.json"; then
-      python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$ART/incidents.json" 2>/dev/null \
-        && cat "$ART/incidents.json" | print_incidents \
-        || echo "  (no incidents yet)"
+    if sentinel_get "/api/v1/incidents" > "$ART/incidents.json"; then
+      print_incidents < "$ART/incidents.json"
     else
-      echo "  (sentinel API unreachable — will retry)"
+      echo "  (sentinel API unreachable)"
     fi
-  fi
-  if [ $SECONDS -ge $NEXT_DIAG ]; then
-    NEXT_DIAG=$((SECONDS + 900))
-    T=$((SECONDS / 60))
-    kubectl get pods -n marketly > "$ART/pods-t${T}m.txt" 2>&1 || true
-    kubectl -n sentinel logs -l app.kubernetes.io/name=sentinel --tail=100 \
-      > "$ART/sentinel-log-t${T}m.txt" 2>&1 || true
+    sentinel_get "/api/v1/ledger" > "$ART/ledger.json" || true
+    sentinel_get "/api/v1/deferred-fixes" > "$ART/deferred-fixes.json" || true
+    kubectl -n marketly get pods -o custom-columns=NAME:.metadata.name,READY:.status.containerStatuses[0].ready,RESTARTS:.status.containerStatuses[0].restartCount --no-headers 2>/dev/null | sed 's/^/    /' || true
   fi
 done
 
 # ---------------------------------------------------------------- phase 9
-log "Phase 9/10: results"
-if sentinel_get "/incidents?limit=50" > "$ART/incidents.json"; then
-  cat "$ART/incidents.json" | print_incidents || true
-fi
-kubectl get pods -n marketly > "$ART/pods-final.txt" 2>&1 || true
-kubectl get applications -n argocd > "$ART/argocd-apps-final.txt" 2>&1 || true
-kubectl -n sentinel logs -l app.kubernetes.io/name=sentinel --tail=1000 \
-  > "$ART/sentinel-log-final.txt" 2>&1 || true
+log "Phase 9/10: final snapshots & scoring"
+sentinel_get "/api/v1/incidents" > "$ART/incidents.json" || true
+sentinel_get "/api/v1/ledger" > "$ART/ledger.json" || true
+sentinel_get "/api/v1/deferred-fixes" > "$ART/deferred-fixes.json" || true
+sentinel_get "/api/v1/ledger/verify" > "$ART/ledger-verify.json" || true
+kubectl -n sentinel logs deploy/sentinel-sentinel --tail=2000 > "$ART/sentinel.log" 2>&1 || true
+kubectl -n marketly get pods -o wide > "$ART/marketly-pods.txt" 2>&1 || true
 
-# Per-service + injector log tails: shows whether the planted bugs actually
-# produced their failure signatures (SMTP refusals, segfault, deadlock,
-# NoSuchElementException) even when the detector missed them.
-for D in checkout-api payments-api inventory-api user-api search-api \
-         shipping-api analytics-worker notification-worker \
-         recommendation-engine traffic-gen login-hammer \
-         sidekiq-injector celery-injector grpc-injector; do
-  kubectl -n marketly logs "deploy/$D" --tail=80 \
-    > "$ART/svclog-$D.txt" 2>&1 || true
-done
-
-# Bug-fired signature matrix: did each planted bug actually produce its
-# failure signature during the soak? Run #7 scored 1/9 detection, but the
-# artifacts later showed 7 of the bugs had never fired at all — without
-# this matrix, "Sentinel missed it" and "harness never triggered it" look
-# identical in the score table.
-{
-  echo "=== Bug-fired signature matrix (from svclog tails) ==="
-  printf "%-24s %-8s %s\n" "SERVICE" "FIRED?" "SIGNATURE"
-  printf "%-24s %-8s %s\n" "-------" "-----" "---------"
-  declare -A SIG=(
-    [payments-api]="rate_limited"
-    [inventory-api]="index out of range"
-    [user-api]="Ineffective mark-compacts|FATAL ERROR"
-    [search-api]="panicked at"
-    [shipping-api]="NoSuchElementException"
-    [analytics-worker]="could not acquire lock|deadlock|NoMethodError"
-    [notification-worker]="send_email.failed|gaierror"
-    [recommendation-engine]="Segmentation fault|SIGSEGV"
-  )
-  for D in payments-api inventory-api user-api search-api \
-           shipping-api analytics-worker notification-worker recommendation-engine; do
-    PAT="${SIG[$D]}"
-    if grep -qE "$PAT" "$ART/svclog-$D.txt" 2>/dev/null; then
-      printf "%-24s %-8s %s\n" "$D" "YES" "$PAT"
-    else
-      printf "%-24s %-8s %s\n" "$D" "no" "$PAT"
-    fi
-  done
-  # checkout-api: with the slow sink (phase 6.6) the signature is NOT a
-  # log line — the frozen event loop stops logging entirely. The bug's
-  # observable effect is liveness-probe failures -> container restarts,
-  # which is exactly what the pod-status detector watches for.
-  CHECKOUT_RESTARTS=$(kubectl -n marketly get pods -l app=checkout-api \
-    -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}' 2>/dev/null || echo "")
-  CHECKOUT_MAX=0
-  for R in $CHECKOUT_RESTARTS; do
-    [ "$R" -gt "$CHECKOUT_MAX" ] 2>/dev/null && CHECKOUT_MAX=$R
-  done
-  if [ "$CHECKOUT_MAX" -gt 0 ] 2>/dev/null; then
-    echo "checkout-api            YES      event-loop freeze -> liveness restarts (max restartCount=$CHECKOUT_MAX)"
-  else
-    echo "checkout-api            no       expected: liveness restarts via slow sink (none observed)"
-  fi
-  # Silent-bug check: inventory oversell leaves no log and no crash — the
-  # only evidence is reserved > stock in the DB.
-  OVERSOLD=$(kubectl -n marketly exec deploy/postgres -- env PGPASSWORD=marketly-eval \
-    psql -U marketly -d inventory -tAc \
-    "SELECT count(*) FROM products WHERE reserved > stock" 2>/dev/null || echo "")
-  if [ "${OVERSOLD:-0}" -gt 0 ] 2>/dev/null; then
-    echo "inventory-api           OVERSOLD  reserved > stock on $OVERSOLD product(s) — silent bug FIRED"
-  else
-    echo "inventory-api           -        (oversell not observed: reserved <= stock)"
-  fi
-} | tee "$ART/bug-fired-matrix.txt"
-
-echo
-echo "PR verification (scripts/04-verify-prs.sh):"
-GITHUB_TOKEN="$GITHUB_TOKEN" bash scripts/04-verify-prs.sh \
-  | tee "$ART/pr-verification.txt" || true
-
-echo
-echo "Recovery verification (scripts/05-verify-recovery.sh):"
-bash scripts/05-verify-recovery.sh | tee "$ART/recovery.txt" || true
+print_incidents < "$ART/incidents.json" || true
 
 # Structured score + step summary
 GITHUB_TOKEN="$GITHUB_TOKEN" python3 scripts/eval-score.py "$ART" \
@@ -955,7 +516,9 @@ fi
 TOTAL=$(python3 -c '
 import json
 try:
-    print(len(json.load(open("'"$ART"'/incidents.json")) or []))  # null = 0
+    raw = json.load(open("'"$ART"'/incidents.json"))
+    items = raw.get("incidents", []) if isinstance(raw, dict) else (raw or [])
+    print(len(items or []))
 except Exception:
     print(0)')
 if [ "$TOTAL" -eq 0 ]; then

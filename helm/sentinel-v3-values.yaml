@@ -1,0 +1,123 @@
+# Sentinel v3 Helm values for the Marketly kind eval.
+# Generic, config-driven: zero ground-truth hints or per-service hacks.
+
+image:
+  repository: sentinel-v3
+  tag: eval
+  pullPolicy: Never
+
+replicaCount: 1
+
+policy:
+  defaultMode: observe
+  preset: conservative
+  watchCRDs: true
+
+storage:
+  driver: sqlite
+  dsn: /data/sentinel.db
+  pvc:
+    enabled: true
+    size: 1Gi
+
+detection:
+  enabled: true
+  rolloutRecency: 30m
+  incidentCooldown: 90m
+  logScanInterval: 30s
+  logErrorThreshold: 3
+
+verification:
+  shortHorizon: 2m
+  longHorizon: 24h
+  pollInterval: 15s
+  minTrafficFloor: 1.0
+  alpha: 0.05
+
+llm:
+  apiKeySecretName: sentinel-llm-keys
+  endpoints:
+    - name: github-gpt-4.1-mini
+      protocol: openai
+      base_url: https://models.github.ai/inference/chat/completions
+      model: openai/gpt-4.1-mini
+      api_key_env: GITHUB_TOKEN
+    - name: groq-120b
+      protocol: openai
+      base_url: https://api.groq.com/openai/v1/chat/completions
+      model: openai/gpt-oss-120b
+      api_key_env: GROQ_API_KEY
+    - name: groq-20b
+      protocol: openai
+      base_url: https://api.groq.com/openai/v1/chat/completions
+      model: openai/gpt-oss-20b
+      api_key_env: GROQ_API_KEY
+    - name: openrouter-free
+      protocol: openai
+      base_url: https://openrouter.ai/api/v1/chat/completions
+      model: openrouter/free
+      api_key_env: OPENROUTER_API_KEY
+  maxBudgetUSD: 2.0
+  maxTokensPerRun: 80000
+  maxSteps: 14
+  dailyMaxTokens: 0
+  dailyMaxUSD: 0
+  maxInCallWait: 25s
+  maxInCallWaits: 3
+  deferredRetry:
+    maxAge: 2h
+    pollInterval: 15s
+    retryTimeout: 5m
+    fallbackDelay: 1m
+
+forge:
+  provider: github
+  baseURL: ""
+  tokenEnv: GITHUB_TOKEN
+  baseBranch: main
+
+serviceRepoMap:
+  marketly/checkout-api:
+    repo_url: https://github.com/marketly-org/checkout-api
+    base_branch: main
+  marketly/payments-api:
+    repo_url: https://github.com/marketly-org/payments-api
+    base_branch: main
+  marketly/inventory-api:
+    repo_url: https://github.com/marketly-org/inventory-api
+    base_branch: main
+  marketly/user-api:
+    repo_url: https://github.com/marketly-org/user-api
+    base_branch: main
+  marketly/search-api:
+    repo_url: https://github.com/marketly-org/search-api
+    base_branch: main
+  marketly/shipping-api:
+    repo_url: https://github.com/marketly-org/shipping-api
+    base_branch: main
+  marketly/analytics-worker:
+    repo_url: https://github.com/marketly-org/analytics-worker
+    base_branch: main
+  marketly/notification-worker:
+    repo_url: https://github.com/marketly-org/notification-worker
+    base_branch: main
+  marketly/recommendation-engine:
+    repo_url: https://github.com/marketly-org/recommendation-engine
+    base_branch: main
+
+fixPipeline:
+  triggerWithoutMitigation: true
+  maxConcurrent: 2
+  runTimeout: 10m
+
+sandbox:
+  driver: local
+  apiEnabled: false
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi

@@ -1,55 +1,25 @@
 name: Sentinel Eval (kind)
 
-# Investigation-quality eval, no Azure required: a kind cluster is born and
-# dies inside this job. Sentinel (released helm chart + image) watches
-# the 9 marketly services, investigates real incidents with the configured
-# LLM provider (gemini by default), opens PRs;
-# scripts/eval-score.py scores them against ground truth.
-#
-# Secrets required (repo Settings → Secrets → Actions):
-#   MARKETLY_GITHUB_TOKEN  PAT with repo + read:packages on marketly-org
-#                          (clone for investigation, open/merge PRs, reset)
-#   GROQ_API_KEY           Groq API key (provider=groq)
-#   GEMINI_API_KEY         Google AI Studio key (provider=gemini, default)
-#   CEREBRAS_API_KEY       Cerebras key (provider=cerebras, needs billing)
-#   OPENROUTER_API_KEY     3rd pool overflow (free ling models, priority 3)
-#
-# Run #1 is a shakeout run: expect to iterate on boot/trigger issues before
-# scores become meaningful. Costs ~60-110 runner-minutes per run.
+# Sentinel v3 honest evaluation on kind + Calico (NetworkPolicy enforced).
+# Builds Sentinel v3 from karimzakzouk/sentinel@v3, deploys the 9 Marketly
+# polyglot services via Argo CD, drives real traffic + job injectors, and
+# scores Sentinel's autonomous PRs against ground-truth fix patterns.
 
 on:
   workflow_dispatch:
     inputs:
       wait_minutes:
         description: "Soak window (minutes) after traffic starts"
-        default: "45"
+        default: "30"
       replicas:
         description: "Replicas per service after Argo sync"
-        default: "2"
-      min_sandbox_level:
-        description: "autoMerge minimum sandbox level (drop to 1 if sandbox can't complete in kind)"
-        default: "3"
-      min_confidence:
-        description: "autoMerge minConfidence floor (0.50 eval-calibrated: self-reported confidence carries no quality signal — run #24 had 0.548 on a fully-sandbox-verified fix; real quality control is sandbox+CI)"
-        default: "0.50"
+        default: "1"
       reset_repos:
         description: "Reset service repos to pre-eval SHAs afterwards (true/false)"
         default: "true"
-      llm_provider:
-        description: "LLM provider: groq | gemini | cerebras (groq leads — run #13: gemini 20-RPM starved 6/7 fix proposals)"
-        default: "groq"
-      fast_model:
-        description: "Fast-tier model (empty = provider default)"
-        default: ""
-      frontier_model:
-        description: "Frontier-tier model (empty = provider default)"
-        default: ""
-      sentinel_chart_version:
-        description: "Sentinel helm chart version to install"
-        default: "1.7.17"
-      max_fix_services:
-        description: "Max distinct services sentinel runs fix pipelines for (0=unlimited; caps LLM spend — run #20 drained Groq's daily TPD and opened 0 PRs)"
-        default: "3"
+      sentinel_ref:
+        description: "Git ref of karimzakzouk/sentinel to build and install"
+        default: "v3"
 
 concurrency:
   group: marketly-eval
@@ -60,26 +30,30 @@ permissions:
 
 jobs:
   eval:
-    name: Detect → Investigate → PR → Score
+    name: Sentinel v3 — Detect → Investigate → PR → Score
     runs-on: ubuntu-latest
-    # GHA expressions have no arithmetic operators, so this is static:
-    # default run (45min soak) finishes in ~2h; this only guards runaways.
-    # If you raise wait_minutes past ~160, raise this too.
-    timeout-minutes: 240
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - name: Generate kind config (GHCR node-level pull auth)
+      - name: Checkout Sentinel v3 source
+        uses: actions/checkout@v4
+        with:
+          repository: karimzakzouk/sentinel
+          ref: ${{ inputs.sentinel_ref || 'v3' }}
+          token: ${{ secrets.MARKETLY_GITHUB_TOKEN }}
+          path: sentinel-src
+
+      - name: Generate kind config (Calico CNI + GHCR pull auth)
         env:
           GHCR_TOKEN: ${{ secrets.MARKETLY_GITHUB_TOKEN }}
         run: |
-          # The 9 service images are private on GHCR and their k8s manifests
-          # carry no imagePullSecrets — authenticating the node's containerd
-          # is the one place that solves every pull (including pods synced
-          # later by Argo CD after a fix merges).
           cat > kind-config.yaml <<EOF
           kind: Cluster
           apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            disableDefaultCNI: true
+            podSubnet: 192.168.0.0/16
           containerdConfigPatches:
           - |-
             [plugins."io.containerd.grpc.v1.cri".registry.configs."ghcr.io".auth]
@@ -92,53 +66,48 @@ jobs:
         with:
           cluster_name: marketly-eval
           config: kind-config.yaml
-          wait: 60s
+          wait: 120s
+
+      - name: Install Calico CNI (enforces NetworkPolicy)
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.29.2/manifests/calico.yaml
+          kubectl -n kube-system rollout status daemonset/calico-node --timeout=240s
+          kubectl -n kube-system rollout status deployment/calico-kube-controllers --timeout=240s
+
+      - name: Build and load Sentinel v3 image into kind
+        run: |
+          docker build -t sentinel-v3:eval sentinel-src/
+          kind load docker-image sentinel-v3:eval --name marketly-eval
 
       - name: Pre-pull public images into kind
-        # Run #11: grpc-injector spent the ENTIRE 45-minute soak stuck in
-        # ContainerCreating — Docker Hub rate-limited the python:3.12-slim
-        # pull inside the runner. 27k calls planned, zero made. Loading the
-        # images into the node's containerd sidesteps Docker Hub entirely.
-        # Best-effort (|| true): a pre-pull failure falls back to a normal
-        # pull at deploy time, which usually still works.
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          for IMG in python:3.12-slim redis:7-alpine busybox:1.36 \
-                     postgres:16-alpine curlimages/curl:8.10.1; do
-            echo "pre-pulling $IMG..."
-            if docker pull "$IMG" 2>/dev/null; then
-              kind load docker-image "$IMG" --name marketly-eval
-              echo "  loaded into kind node"
-            else
-              echo "  WARNING: pre-pull failed for $IMG (pods will pull at deploy time)"
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          fi
+          for img in postgres:16-alpine redis:7-alpine python:3.12-slim curlimages/curl:8.11.1; do
+            if docker pull "$img"; then
+              kind load docker-image "$img" --name marketly-eval
             fi
           done
 
-      - name: Run eval
+      - name: Run Sentinel v3 eval
         env:
           GITHUB_TOKEN: ${{ secrets.MARKETLY_GITHUB_TOKEN }}
-          LLM_PROVIDER: ${{ inputs.llm_provider }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          WAIT_MINUTES: ${{ inputs.wait_minutes }}
-          REPLICAS: ${{ inputs.replicas }}
-          MIN_SANDBOX_LEVEL: ${{ inputs.min_sandbox_level }}
-          RESET_REPOS: ${{ inputs.reset_repos }}
-          FAST_MODEL: ${{ inputs.fast_model }}
-          FRONTIER_MODEL: ${{ inputs.frontier_model }}
-          SENTINEL_CHART_VERSION: ${{ inputs.sentinel_chart_version }}
-          MIN_CONFIDENCE: ${{ inputs.min_confidence }}
-          MAX_FIX_SERVICES: ${{ inputs.max_fix_services }}
+          WAIT_MINUTES: ${{ inputs.wait_minutes || '30' }}
+          REPLICAS: ${{ inputs.replicas || '1' }}
+          RESET_REPOS: ${{ inputs.reset_repos || 'true' }}
         run: bash scripts/10-github-eval.sh
 
       - name: Upload eval artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: eval-results
+          name: eval-results-v3
           path: eval-artifacts/
           if-no-files-found: ignore
 
@@ -149,10 +118,5 @@ jobs:
           kubectl get pods -A -o wide || true
           echo "=== argocd apps ==="
           kubectl get applications -n argocd || true
-          echo "=== marketly pod describes ==="
-          for p in $(kubectl -n marketly get pod -o name 2>/dev/null); do
-            echo "--- $p ---"
-            kubectl -n marketly describe "$p" 2>/dev/null | tail -30 || true
-          done
           echo "=== sentinel logs ==="
-          kubectl -n sentinel logs -l app.kubernetes.io/name=sentinel --tail=200 2>/dev/null || true
+          kubectl -n sentinel logs -l app.kubernetes.io/name=sentinel --tail=300 2>/dev/null || true
