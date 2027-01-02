@@ -37,6 +37,14 @@ verification:
 llm:
   apiKeySecretName: sentinel-llm-keys
   endpoints:
+    - name: azure-deepseek-v4-flash
+      protocol: openai
+      base_url: https://sentinel-ais-kz.cognitiveservices.azure.com/openai/v1/chat/completions
+      model: deepseek-v4-flash
+      api_key_env: AZURE_AIS_API_KEY
+      prompt_price_per_1m: 0.14
+      completion_price_per_1m: 0.28
+      cached_prompt_price_per_1m: 0.014
     - name: azure-gpt-4.1-mini
       protocol: openai
       base_url: https://sentinel-aoai-kz.openai.azure.com/openai/v1/chat/completions

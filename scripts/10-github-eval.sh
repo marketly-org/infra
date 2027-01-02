@@ -397,6 +397,7 @@ kubectl create namespace sentinel --dry-run=client -o yaml | kubectl apply -f -
 
 kubectl -n sentinel create secret generic sentinel-llm-keys \
   --from-literal=GITHUB_TOKEN="$GITHUB_TOKEN" \
+  --from-literal=AZURE_AIS_API_KEY="${AZURE_AIS_API_KEY:-}" \
   --from-literal=AZURE_OPENAI_API_KEY="${AZURE_OPENAI_API_KEY:-}" \
   --from-literal=GROQ_API_KEY="${GROQ_API_KEY:-}" \
   --from-literal=OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-}" \
